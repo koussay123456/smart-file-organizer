@@ -1,13 +1,15 @@
-import os
+import argparse
+import json
 import re
 import shutil
+import unicodedata
 import requests
 from pathlib import Path
 from pypdf import PdfReader
 
-# Configuration d'Ollama (tourne en local sur votre RTX 2060)
-OLLAMA_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "hf.co/unsloth/NVIDIA-Nemotron-3-Nano-4B-GGUF:Q4_K_M"
+OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
+OLLAMA_GENERATE_URL = "http://localhost:11434/api/generate"
+DEFAULT_MODEL = "qwen3:4b"
 
 CATEGORIES = {
     "Images": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"],
@@ -15,14 +17,16 @@ CATEGORIES = {
     "Archives": [".zip", ".rar", ".7z", ".tar", ".gz"],
     "Videos": [".mp4", ".mkv", ".avi", ".mov"],
     "Audio": [".mp3", ".wav", ".flac", ".ogg"],
-    "Installateurs": [".exe", ".msi", ".deb", ".iso"]
+    "Installateurs": [".exe", ".msi", ".deb", ".iso"],
 }
 
-# Fichiers système à ne jamais déplacer
 SYSTEM_FILES = {"ntuser.dat", "desktop.ini", "thumbs.db"}
 PROTECTED_EXTENSIONS = {".dat", ".log", ".ini", ".sys", ".tmp"}
+PROJECT_FILES = {"organizer.py", "requirements.txt", "README.md", ".gitignore"}
+
 
 def normalize_path(raw_path):
+    """Convertit un chemin Windows (ex: C:\\Users\\...) en chemin WSL2 si nécessaire."""
     cleaned = raw_path.strip().strip('"').strip("'")
     if len(cleaned) >= 2 and cleaned[1] == ":":
         drive_letter = cleaned[0].lower()
@@ -30,8 +34,9 @@ def normalize_path(raw_path):
         return f"/mnt/{drive_letter}{rest_of_path}"
     return cleaned
 
+
 def extract_pdf_text(pdf_path, max_chars=1200):
-    """Extrait le début du texte d'un PDF."""
+    """Extrait le début du texte d'un PDF (2 premières pages max)."""
     try:
         reader = PdfReader(str(pdf_path))
         text = ""
@@ -44,34 +49,75 @@ def extract_pdf_text(pdf_path, max_chars=1200):
         print(f"  [Info] Impossible de lire le texte de {pdf_path.name} ({e})")
         return ""
 
-def generate_smart_name(text, original_stem):
-    """Demande à Ollama (RTX 2060) de proposer un nom de fichier court et descriptif."""
+
+def clean_filename_stem(raw_name):
+    """Nettoie la réponse du LLM pour obtenir un nom de fichier ASCII valide."""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_name, flags=re.DOTALL).strip()
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    cleaned = lines[0] if lines else ""
+
+    cleaned = re.sub(r"\.pdf$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = unicodedata.normalize("NFKD", cleaned).encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", cleaned.lower())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+
+    return cleaned[:50].rstrip("_")
+
+
+def generate_smart_name(text, original_stem, model_name=DEFAULT_MODEL):
+    """Demande à Ollama un nom de fichier court en JSON structuré."""
     if not text:
+        print("  [Info] Aucun texte extractible (PDF scanné ?). Nom original conservé.")
         return original_stem
 
-    prompt = (
-        "Tu es un assistant de classement de fichiers. Lis cet extrait de document "
-        "et génère UNIQUEMENT un nom de fichier court en français (3 à 5 mots maximum, "
-        "en minuscules, séparés par des underscores _, sans accents ni extension). "
-        "Exemple : facture_electricite_janvier ou cours_reseaux_tcp_ip. "
-        "Ne réponds rien d'autre que le nom du fichier.\n\n"
-        f"Texte du document :\n{text}"
-    )
+    payload = {
+        "model": model_name,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Tu es un outil de renommage de fichiers. "
+                    "Réponds UNIQUEMENT avec un objet JSON contenant la clé 'filename'. "
+                    "La valeur doit être un titre court en français décrivant le sujet du document : "
+                    "3 à 5 mots en minuscules, séparés par des underscores _, sans accents ni extension. "
+                    "Exemples : cours_intelligence_artificielle, evaluation_mathematiques, td_algorithmes_predictions. "
+                    "/no_think"
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Extrait du document :\n{text}\n\nGénère le nom de fichier en JSON. /no_think",
+            },
+        ],
+        "stream": False,
+        "think": False,
+        "format": {
+            "type": "object",
+            "properties": {"filename": {"type": "string"}},
+            "required": ["filename"],
+        },
+        "options": {
+            "num_predict": 45,
+            "temperature": 0.1,
+        },
+    }
 
     try:
-        response = requests.post(
-            OLLAMA_URL,
-            json={"model": MODEL_NAME, "prompt": prompt, "stream": False},
-            timeout=30
-        )
+        response = requests.post(OLLAMA_CHAT_URL, json=payload, timeout=120)
         response.raise_for_status()
-        raw_name = response.json().get("response", "").strip()
-        
-        clean_name = re.sub(r'[^a-zA-Z0-9_-]', '_', raw_name.lower())
-        clean_name = re.sub(r'_+', '_', clean_name).strip('_')
-        
-        if 3 <= len(clean_name) <= 50:
+        content = response.json().get("message", {}).get("content", "").strip()
+
+        try:
+            raw_name = json.loads(content).get("filename", "")
+        except json.JSONDecodeError:
+            raw_name = content
+
+        clean_name = clean_filename_stem(raw_name)
+
+        if len(clean_name) >= 3:
             return clean_name
+
+        print(f"  [Info] Réponse IA ignorée ('{content[:60]}'). Nom original conservé.")
     except requests.exceptions.ConnectionError:
         print("  [Attention] Ollama n'est pas joignable sur localhost:11434. Nom original conservé.")
     except Exception as e:
@@ -79,74 +125,145 @@ def generate_smart_name(text, original_stem):
 
     return original_stem
 
-def get_unique_destination(dest_dir, filename):
+
+def unload_model(model_name=DEFAULT_MODEL):
+    """Décharge le modèle de la VRAM à la fin du tri pour reposer le GPU."""
+    try:
+        requests.post(
+            OLLAMA_GENERATE_URL,
+            json={"model": model_name, "keep_alive": 0},
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def get_unique_destination(dest_dir, filename, reserved_paths=None):
+    """Garantit un nom unique (y compris pendant une simulation --dry-run)."""
+    reserved = reserved_paths if reserved_paths is not None else set()
     dest_path = dest_dir / filename
     counter = 1
     stem = Path(filename).stem
     suffix = Path(filename).suffix
-    while dest_path.exists():
+
+    while dest_path.exists() or dest_path in reserved:
         dest_path = dest_dir / f"{stem}_{counter}{suffix}"
         counter += 1
+
+    reserved.add(dest_path)
     return dest_path
 
-def organize_folder(target_dir):
-    target_path = Path(normalize_path(target_dir))
-    
-    if not target_path.exists():
+
+def organize_folder(target_dir, dry_run=False, model_name=DEFAULT_MODEL, use_ai=True):
+    target_path = Path(normalize_path(target_dir)).expanduser()
+
+    if not target_path.exists() or not target_path.is_dir():
         print(f"Erreur : Le dossier '{target_path}' n'existe pas.")
         return
 
-    # Sécurité : bloquer le tri de la racine du profil utilisateur Windows
     if target_path.parent == Path("/mnt/c/Users"):
         print("Sécurité : Impossible de trier la racine du dossier utilisateur Windows.")
         print("Veuillez cibler un sous-dossier précis (ex: C:\\Users\\kouss\\Downloads).")
         return
 
-    files_moved = 0
+    if dry_run:
+        print(f"=== MODE SIMULATION (--dry-run) sur {target_path} ===")
+        print("Aucun fichier ne sera déplacé ni renommé.\n")
 
-    for item in target_path.iterdir():
-        # Ignorer les dossiers, les fichiers du projet, les fichiers cachés (.) et les fichiers système
-        if (
-            item.is_dir()
-            or item.name.startswith(".")
-            or item.name.lower() in SYSTEM_FILES
-            or item.suffix.lower() in PROTECTED_EXTENSIONS
-            or item.name in ["organizer.py", "requirements.txt", "README.md"]
-        ):
-            continue
+    files_processed = 0
+    pdf_analyzed = False
+    reserved_paths = set()
 
-        file_ext = item.suffix.lower()
-        destination_folder = "Autres"
+    try:
+        for item in sorted(target_path.iterdir()):
+            if (
+                item.is_dir()
+                or item.name.startswith(".")
+                or item.name.lower() in SYSTEM_FILES
+                or item.suffix.lower() in PROTECTED_EXTENSIONS
+                or item.name in PROJECT_FILES
+            ):
+                continue
 
-        for category, extensions in CATEGORIES.items():
-            if file_ext in extensions:
-                destination_folder = category
-                break
+            file_ext = item.suffix.lower()
+            destination_folder = "Autres"
 
-        new_filename = item.name
+            for category, extensions in CATEGORIES.items():
+                if file_ext in extensions:
+                    destination_folder = category
+                    break
 
-        if file_ext == ".pdf":
-            print(f"Analyse IA en cours pour : {item.name}...")
-            text = extract_pdf_text(item)
-            smart_stem = generate_smart_name(text, item.stem)
-            new_filename = f"{smart_stem}{file_ext}"
+            new_filename = item.name
 
-        dest_dir_path = target_path / destination_folder
-        dest_dir_path.mkdir(exist_ok=True)
+            if file_ext == ".pdf" and use_ai:
+                print(f"Analyse IA en cours pour : {item.name}...")
+                pdf_analyzed = True
+                text = extract_pdf_text(item)
+                smart_stem = generate_smart_name(text, item.stem, model_name=model_name)
+                new_filename = f"{smart_stem}{file_ext}"
 
-        final_dest = get_unique_destination(dest_dir_path, new_filename)
-        
-        try:
-            shutil.move(str(item), str(final_dest))
-            print(f"Déplacé : {item.name} -> {destination_folder}/{final_dest.name}")
-            files_moved += 1
-        except PermissionError:
-            print(f"  [Ignoré] Fichier verrouillé ou protégé : {item.name}")
-        except Exception as e:
-            print(f"  [Erreur] Impossible de déplacer {item.name} : {e}")
+            dest_dir_path = target_path / destination_folder
+            final_dest = get_unique_destination(dest_dir_path, new_filename, reserved_paths)
 
-    print(f"\nTerminé ! {files_moved} fichier(s) organisé(s).")
+            if dry_run:
+                print(f"[Simulation] {item.name} -> {destination_folder}/{final_dest.name}")
+                files_processed += 1
+            else:
+                dest_dir_path.mkdir(exist_ok=True)
+                try:
+                    shutil.move(str(item), str(final_dest))
+                    print(f"Déplacé : {item.name} -> {destination_folder}/{final_dest.name}")
+                    files_processed += 1
+                except PermissionError:
+                    print(f"  [Ignoré] Fichier verrouillé ou protégé : {item.name}")
+                except Exception as e:
+                    print(f"  [Erreur] Impossible de déplacer {item.name} : {e}")
+    except KeyboardInterrupt:
+        print("\nTri interrompu par l'utilisateur.")
+    finally:
+        if pdf_analyzed:
+            unload_model(model_name)
+
+    action = "simulé(s)" if dry_run else "organisé(s)"
+    print(f"\nTerminé ! {files_processed} fichier(s) {action}.")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Trie un dossier par catégories et renomme intelligemment les PDF via Ollama en local."
+    )
+    parser.add_argument(
+        "folder",
+        nargs="?",
+        help="Chemin du dossier à trier (format Linux/WSL2 ou Windows C:\\...)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        "-n",
+        action="store_true",
+        help="Prévisualise les renommages et déplacements sans modifier les fichiers.",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Modèle Ollama à utiliser pour les PDF (défaut : {DEFAULT_MODEL}).",
+    )
+    parser.add_argument(
+        "--no-ai",
+        action="store_true",
+        help="Trie uniquement par extension sans appeler Ollama.",
+    )
+    return parser.parse_args()
+
 
 if __name__ == "__main__":
-    dossier = input("Entrez le chemin du dossier à trier (ex: C:\\Users\\kouss\\Downloads) : ")
-    organize_folder(dossier)
+    args = parse_args()
+    dossier = args.folder or input(
+        "Entrez le chemin du dossier à trier (ex: C:\\Users\\kouss\\Downloads) : "
+    )
+    organize_folder(
+        dossier,
+        dry_run=args.dry_run,
+        model_name=args.model,
+        use_ai=not args.no_ai,
+    )
