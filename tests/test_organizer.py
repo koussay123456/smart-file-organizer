@@ -1,5 +1,6 @@
 import pytest
 import requests
+from docx import Document
 import organizer
 
 
@@ -24,6 +25,7 @@ def test_normalize_path(raw, expected):
     "raw,expected",
     [
         ("Évaluation Mathématiques!.pdf", "evaluation_mathematiques"),
+        ("Rapport de Stage Réseaux.DOCX", "rapport_de_stage_reseaux"),
         (
             "<think>réflexion interne\nsur deux lignes</think>\n  cours_ia_intro.PDF  \nLigne en trop",
             "cours_ia_intro",
@@ -41,6 +43,62 @@ def test_clean_filename_stem_truncates_to_50_chars():
     result = organizer.clean_filename_stem(long_name)
     assert len(result) <= 50
     assert not result.endswith("_")
+
+
+# --- Tests d'extraction DOCX et fallback OCR PDF ---
+
+def test_extract_docx_text_reads_paragraphs_and_tables(tmp_path):
+    docx_file = tmp_path / "rapport.docx"
+    doc = Document()
+    doc.add_paragraph("Rapport de projet Intelligence Artificielle")
+    table = doc.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "Module"
+    table.cell(0, 1).text = "Réseaux de neurones"
+    doc.save(docx_file)
+
+    extracted = organizer.extract_docx_text(docx_file)
+    assert "Rapport de projet Intelligence Artificielle" in extracted
+    assert "Module Réseaux de neurones" in extracted
+
+
+def test_extract_pdf_text_triggers_ocr_when_scanned(tmp_path, monkeypatch):
+    class DummyPage:
+        def extract_text(self):
+            return ""
+
+    class DummyReader:
+        def __init__(self, _path):
+            self.pages = [DummyPage()]
+
+    monkeypatch.setattr(organizer, "PdfReader", DummyReader)
+    monkeypatch.setattr(
+        organizer,
+        "extract_pdf_text_ocr",
+        lambda *args, **kwargs: "Facture electricite janvier 2026",
+    )
+
+    fake_pdf = tmp_path / "scan.pdf"
+    assert organizer.extract_pdf_text(fake_pdf, enable_ocr=True) == "Facture electricite janvier 2026"
+    assert organizer.extract_pdf_text(fake_pdf, enable_ocr=False) == ""
+
+
+def test_extract_pdf_text_skips_ocr_when_native_text_is_sufficient(tmp_path, monkeypatch):
+    class DummyPage:
+        def extract_text(self):
+            return "Introduction aux algorithmes avec predictions et structures de donnees."
+
+    class DummyReader:
+        def __init__(self, _path):
+            self.pages = [DummyPage()]
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("L'OCR ne devrait pas être appelé quand le PDF contient déjà du texte.")
+
+    monkeypatch.setattr(organizer, "PdfReader", DummyReader)
+    monkeypatch.setattr(organizer, "extract_pdf_text_ocr", fail_if_called)
+
+    result = organizer.extract_pdf_text(tmp_path / "natif.pdf", enable_ocr=True)
+    assert "algorithmes avec predictions" in result
 
 
 # --- Tests de get_unique_destination ---
@@ -84,37 +142,38 @@ def test_generate_smart_name_connection_error_fallback(monkeypatch):
 
 # --- Tests du mode --dry-run et du tri complet ---
 
-def test_organize_folder_dry_run_does_not_modify_files(tmp_path, monkeypatch, capsys):
-    # Préparation des fichiers de test (y compris système et caché)
+def test_organize_folder_dry_run_handles_pdf_and_docx(tmp_path, monkeypatch, capsys):
     (tmp_path / "photo.jpg").write_bytes(b"img")
     (tmp_path / "doc1.pdf").write_bytes(b"%PDF")
     (tmp_path / "doc2.pdf").write_bytes(b"%PDF")
+    (tmp_path / "notes.docx").write_bytes(b"PK")
     (tmp_path / "desktop.ini").write_text("system")
     (tmp_path / ".env").write_text("hidden")
 
     unloaded = []
-    monkeypatch.setattr(organizer, "extract_pdf_text", lambda path: "Contenu PDF simulé")
+    monkeypatch.setattr(organizer, "extract_pdf_text", lambda *args, **kwargs: "Contenu PDF simulé")
+    monkeypatch.setattr(organizer, "extract_docx_text", lambda *args, **kwargs: "Contenu Word simulé")
     monkeypatch.setattr(
-        organizer, "generate_smart_name", lambda text, stem, model_name=None: "cours_ia"
+        organizer,
+        "generate_smart_name",
+        lambda text, stem, model_name=None: "notes_word" if "Word" in text else "cours_ia",
     )
     monkeypatch.setattr(organizer, "unload_model", lambda model_name=None: unloaded.append(True))
 
     organizer.organize_folder(str(tmp_path), dry_run=True)
 
-    # Aucun fichier ne doit avoir été déplacé et aucun sous-dossier créé
     assert (tmp_path / "photo.jpg").exists()
     assert (tmp_path / "doc1.pdf").exists()
-    assert (tmp_path / "doc2.pdf").exists()
+    assert (tmp_path / "notes.docx").exists()
     assert not (tmp_path / "Images").exists()
     assert not (tmp_path / "Documents").exists()
-
-    # Le modèle GPU doit tout de même être déchargé après l'analyse PDF
     assert unloaded == [True]
 
     output = capsys.readouterr().out
     assert "[Simulation] photo.jpg -> Images/photo.jpg" in output
     assert "[Simulation] doc1.pdf -> Documents/cours_ia.pdf" in output
     assert "[Simulation] doc2.pdf -> Documents/cours_ia_1.pdf" in output
+    assert "[Simulation] notes.docx -> Documents/notes_word.docx" in output
     assert "desktop.ini" not in output
     assert ".env" not in output
 

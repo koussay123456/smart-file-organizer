@@ -10,6 +10,8 @@ from pypdf import PdfReader
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
 OLLAMA_GENERATE_URL = "http://localhost:11434/api/generate"
 DEFAULT_MODEL = "qwen3:4b"
+DEFAULT_OCR_LANG = "fra+eng"
+MIN_TEXT_LENGTH_FOR_OCR = 30
 
 CATEGORIES = {
     "Images": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"],
@@ -20,9 +22,10 @@ CATEGORIES = {
     "Installateurs": [".exe", ".msi", ".deb", ".iso"],
 }
 
+AI_SUPPORTED_EXTENSIONS = {".pdf", ".docx"}
 SYSTEM_FILES = {"ntuser.dat", "desktop.ini", "thumbs.db"}
 PROTECTED_EXTENSIONS = {".dat", ".log", ".ini", ".sys", ".tmp"}
-PROJECT_FILES = {"organizer.py", "requirements.txt", "README.md", ".gitignore"}
+PROJECT_FILES = {"organizer.py", "requirements.txt", "README.md", ".gitignore", "pytest.ini"}
 
 
 def normalize_path(raw_path):
@@ -35,19 +38,124 @@ def normalize_path(raw_path):
     return cleaned
 
 
-def extract_pdf_text(pdf_path, max_chars=1200):
-    """Extrait le début du texte d'un PDF (2 premières pages max)."""
+def extract_pdf_text_ocr(pdf_path, max_chars=1200, max_pages=2, ocr_lang=DEFAULT_OCR_LANG):
+    """Fallback OCR léger pour les PDF scannés (pypdfium2 + Tesseract)."""
+    try:
+        import pypdfium2 as pdfium
+        import pytesseract
+    except ImportError:
+        print("  [Info] OCR indisponible (installez pypdfium2 et pytesseract).")
+        return ""
+
+    pdf = None
+    try:
+        pdf = pdfium.PdfDocument(str(pdf_path))
+        text_parts = []
+        total_len = 0
+
+        for page_index in range(min(len(pdf), max_pages)):
+            page = pdf[page_index]
+            bitmap = page.render(scale=2)
+            pil_image = bitmap.to_pil()
+            try:
+                page_text = pytesseract.image_to_string(pil_image, lang=ocr_lang)
+            except pytesseract.TesseractError:
+                page_text = pytesseract.image_to_string(pil_image)
+            finally:
+                pil_image.close()
+
+            cleaned_page = page_text.strip()
+            if cleaned_page:
+                text_parts.append(cleaned_page)
+                total_len += len(cleaned_page) + 1
+                if total_len >= max_chars:
+                    break
+
+        return "\n".join(text_parts)[:max_chars].strip()
+    except pytesseract.TesseractNotFoundError:
+        print("  [Info] Tesseract introuvable (sudo apt install tesseract-ocr tesseract-ocr-fra).")
+        return ""
+    except Exception as e:
+        print(f"  [Info] Échec OCR sur {pdf_path.name} ({e})")
+        return ""
+    finally:
+        if pdf is not None:
+            pdf.close()
+
+
+def extract_pdf_text(pdf_path, max_chars=1200, enable_ocr=True, ocr_lang=DEFAULT_OCR_LANG):
+    """Extrait le début du texte d'un PDF (2 premières pages max), avec fallback OCR si scanné."""
+    text = ""
     try:
         reader = PdfReader(str(pdf_path))
-        text = ""
         for page in reader.pages[:2]:
-            text += page.extract_text() or ""
+            text += (page.extract_text() or "") + "\n"
             if len(text) >= max_chars:
                 break
-        return text[:max_chars].strip()
+        text = text[:max_chars].strip()
     except Exception as e:
         print(f"  [Info] Impossible de lire le texte de {pdf_path.name} ({e})")
+
+    if len(text) < MIN_TEXT_LENGTH_FOR_OCR and enable_ocr:
+        print(f"  [OCR] Peu ou pas de texte natif dans {pdf_path.name}, tentative OCR...")
+        ocr_text = extract_pdf_text_ocr(pdf_path, max_chars=max_chars, ocr_lang=ocr_lang)
+        if ocr_text:
+            return ocr_text
+
+    return text
+
+
+def extract_docx_text(docx_path, max_chars=1200):
+    """Extrait le début du texte d'un document Word (.docx), paragraphes et tableaux inclus."""
+    try:
+        from docx import Document
+    except ImportError:
+        print("  [Info] Module 'python-docx' absent (pip install python-docx).")
         return ""
+
+    try:
+        doc = Document(str(docx_path))
+        chunks = []
+        total_len = 0
+
+        for para in doc.paragraphs:
+            line = para.text.strip()
+            if line:
+                chunks.append(line)
+                total_len += len(line) + 1
+                if total_len >= max_chars:
+                    break
+
+        if total_len < max_chars:
+            for table in doc.tables:
+                for row in table.rows:
+                    row_text = " ".join(
+                        cell.text.strip() for cell in row.cells if cell.text.strip()
+                    )
+                    if row_text:
+                        chunks.append(row_text)
+                        total_len += len(row_text) + 1
+                        if total_len >= max_chars:
+                            break
+                if total_len >= max_chars:
+                    break
+
+        return "\n".join(chunks)[:max_chars].strip()
+    except Exception as e:
+        print(f"  [Info] Impossible de lire le texte de {docx_path.name} ({e})")
+        return ""
+
+
+def extract_document_text(file_path, max_chars=1200, enable_ocr=True, ocr_lang=DEFAULT_OCR_LANG):
+    """Route l'extraction de texte selon l'extension (.pdf ou .docx)."""
+    ext = file_path.suffix.lower()
+    if ext == ".pdf":
+        return extract_pdf_text(
+            file_path, max_chars=max_chars, enable_ocr=enable_ocr, ocr_lang=ocr_lang
+        )
+    if ext == ".docx":
+        return extract_docx_text(file_path, max_chars=max_chars)
+    return ""
 
 
 def clean_filename_stem(raw_name):
@@ -56,7 +164,7 @@ def clean_filename_stem(raw_name):
     lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
     cleaned = lines[0] if lines else ""
 
-    cleaned = re.sub(r"\.pdf$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\.(pdf|docx)$", "", cleaned, flags=re.IGNORECASE)
     cleaned = unicodedata.normalize("NFKD", cleaned).encode("ascii", "ignore").decode("ascii")
     cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", cleaned.lower())
     cleaned = re.sub(r"_+", "_", cleaned).strip("_")
@@ -67,7 +175,7 @@ def clean_filename_stem(raw_name):
 def generate_smart_name(text, original_stem, model_name=DEFAULT_MODEL):
     """Demande à Ollama un nom de fichier court en JSON structuré."""
     if not text:
-        print("  [Info] Aucun texte extractible (PDF scanné ?). Nom original conservé.")
+        print("  [Info] Aucun texte extractible. Nom original conservé.")
         return original_stem
 
     payload = {
@@ -80,7 +188,7 @@ def generate_smart_name(text, original_stem, model_name=DEFAULT_MODEL):
                     "Réponds UNIQUEMENT avec un objet JSON contenant la clé 'filename'. "
                     "La valeur doit être un titre court en français décrivant le sujet du document : "
                     "3 à 5 mots en minuscules, séparés par des underscores _, sans accents ni extension. "
-                    "Exemples : cours_intelligence_artificielle, evaluation_mathematiques, td_algorithmes_predictions. "
+                    "Exemples : cours_intelligence_artificielle, evaluation_mathematiques, rapport_stage_reseaux. "
                     "/no_think"
                 ),
             },
@@ -154,7 +262,14 @@ def get_unique_destination(dest_dir, filename, reserved_paths=None):
     return dest_path
 
 
-def organize_folder(target_dir, dry_run=False, model_name=DEFAULT_MODEL, use_ai=True):
+def organize_folder(
+    target_dir,
+    dry_run=False,
+    model_name=DEFAULT_MODEL,
+    use_ai=True,
+    enable_ocr=True,
+    ocr_lang=DEFAULT_OCR_LANG,
+):
     target_path = Path(normalize_path(target_dir)).expanduser()
 
     if not target_path.exists() or not target_path.is_dir():
@@ -171,7 +286,7 @@ def organize_folder(target_dir, dry_run=False, model_name=DEFAULT_MODEL, use_ai=
         print("Aucun fichier ne sera déplacé ni renommé.\n")
 
     files_processed = 0
-    pdf_analyzed = False
+    ai_used = False
     reserved_paths = set()
 
     try:
@@ -195,10 +310,12 @@ def organize_folder(target_dir, dry_run=False, model_name=DEFAULT_MODEL, use_ai=
 
             new_filename = item.name
 
-            if file_ext == ".pdf" and use_ai:
+            if file_ext in AI_SUPPORTED_EXTENSIONS and use_ai:
                 print(f"Analyse IA en cours pour : {item.name}...")
-                pdf_analyzed = True
-                text = extract_pdf_text(item)
+                ai_used = True
+                text = extract_document_text(
+                    item, enable_ocr=enable_ocr, ocr_lang=ocr_lang
+                )
                 smart_stem = generate_smart_name(text, item.stem, model_name=model_name)
                 new_filename = f"{smart_stem}{file_ext}"
 
@@ -221,7 +338,7 @@ def organize_folder(target_dir, dry_run=False, model_name=DEFAULT_MODEL, use_ai=
     except KeyboardInterrupt:
         print("\nTri interrompu par l'utilisateur.")
     finally:
-        if pdf_analyzed:
+        if ai_used:
             unload_model(model_name)
 
     action = "simulé(s)" if dry_run else "organisé(s)"
@@ -230,7 +347,7 @@ def organize_folder(target_dir, dry_run=False, model_name=DEFAULT_MODEL, use_ai=
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Trie un dossier par catégories et renomme intelligemment les PDF via Ollama en local."
+        description="Trie un dossier par catégories et renomme les PDF/DOCX via Ollama en local."
     )
     parser.add_argument(
         "folder",
@@ -246,12 +363,22 @@ def parse_args():
     parser.add_argument(
         "--model",
         default=DEFAULT_MODEL,
-        help=f"Modèle Ollama à utiliser pour les PDF (défaut : {DEFAULT_MODEL}).",
+        help=f"Modèle Ollama à utiliser (défaut : {DEFAULT_MODEL}).",
     )
     parser.add_argument(
         "--no-ai",
         action="store_true",
         help="Trie uniquement par extension sans appeler Ollama.",
+    )
+    parser.add_argument(
+        "--no-ocr",
+        action="store_true",
+        help="Désactive le fallback OCR sur les PDF scannés.",
+    )
+    parser.add_argument(
+        "--ocr-lang",
+        default=DEFAULT_OCR_LANG,
+        help=f"Langues Tesseract séparées par '+' (ex: fra+eng+ara, défaut : {DEFAULT_OCR_LANG}).",
     )
     return parser.parse_args()
 
@@ -266,4 +393,6 @@ if __name__ == "__main__":
         dry_run=args.dry_run,
         model_name=args.model,
         use_ai=not args.no_ai,
+        enable_ocr=not args.no_ocr,
+        ocr_lang=args.ocr_lang,
     )
