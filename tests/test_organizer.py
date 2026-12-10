@@ -197,3 +197,63 @@ def test_organize_folder_no_ai_moves_files_and_skips_protected(tmp_path, monkeyp
 def test_organize_folder_nonexistent_path(tmp_path, capsys):
     organizer.organize_folder(str(tmp_path / "dossier_inexistant"))
     assert "n'existe pas" in capsys.readouterr().out
+
+
+# --- Tests de l'historique et de l'option --undo ---
+
+def test_undo_restores_files_and_cleans_empty_folders(tmp_path):
+    (tmp_path / "vacances.jpg").write_bytes(b"img")
+    (tmp_path / "cours.pdf").write_bytes(b"%PDF")
+
+    organizer.organize_folder(str(tmp_path), use_ai=False)
+
+    assert (tmp_path / "Images" / "vacances.jpg").exists()
+    assert (tmp_path / "Documents" / "cours.pdf").exists()
+    assert (tmp_path / organizer.HISTORY_FILENAME).exists()
+
+    organizer.undo_last_organize(str(tmp_path))
+
+    assert (tmp_path / "vacances.jpg").exists()
+    assert (tmp_path / "cours.pdf").exists()
+    assert not (tmp_path / "Images").exists()
+    assert not (tmp_path / "Documents").exists()
+    assert not (tmp_path / organizer.HISTORY_FILENAME).exists()
+
+
+def test_undo_dry_run_does_not_restore_or_delete_history(tmp_path, capsys):
+    (tmp_path / "note.txt").write_text("contenu")
+    organizer.organize_folder(str(tmp_path), use_ai=False)
+
+    organizer.undo_last_organize(str(tmp_path), dry_run=True)
+
+    assert (tmp_path / "Documents" / "note.txt").exists()
+    assert not (tmp_path / "note.txt").exists()
+    assert (tmp_path / organizer.HISTORY_FILENAME).exists()
+    assert "[Simulation] Documents/note.txt -> note.txt" in capsys.readouterr().out
+
+
+def test_undo_handles_multiple_sessions_lifo(tmp_path):
+    # Session 1
+    (tmp_path / "photo1.png").write_bytes(b"png")
+    organizer.organize_folder(str(tmp_path), use_ai=False)
+
+    # Session 2
+    (tmp_path / "archive.zip").write_bytes(b"zip")
+    organizer.organize_folder(str(tmp_path), use_ai=False)
+
+    # Premier --undo : annule uniquement la session 2
+    organizer.undo_last_organize(str(tmp_path))
+    assert (tmp_path / "archive.zip").exists()
+    assert not (tmp_path / "Archives").exists()
+    assert (tmp_path / "Images" / "photo1.png").exists()
+
+    # Second --undo : annule la session 1
+    organizer.undo_last_organize(str(tmp_path))
+    assert (tmp_path / "photo1.png").exists()
+    assert not (tmp_path / "Images").exists()
+    assert not (tmp_path / organizer.HISTORY_FILENAME).exists()
+
+
+def test_undo_without_history_prints_message(tmp_path, capsys):
+    organizer.undo_last_organize(str(tmp_path))
+    assert "Aucun historique" in capsys.readouterr().out

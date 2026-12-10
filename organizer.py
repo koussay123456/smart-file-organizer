@@ -3,8 +3,9 @@ import json
 import re
 import shutil
 import unicodedata
-import requests
+from datetime import datetime
 from pathlib import Path
+import requests
 from pypdf import PdfReader
 
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
@@ -12,6 +13,7 @@ OLLAMA_GENERATE_URL = "http://localhost:11434/api/generate"
 DEFAULT_MODEL = "qwen3:4b"
 DEFAULT_OCR_LANG = "fra+eng"
 MIN_TEXT_LENGTH_FOR_OCR = 30
+HISTORY_FILENAME = ".organizer_history.json"
 
 CATEGORIES = {
     "Images": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"],
@@ -25,7 +27,14 @@ CATEGORIES = {
 AI_SUPPORTED_EXTENSIONS = {".pdf", ".docx"}
 SYSTEM_FILES = {"ntuser.dat", "desktop.ini", "thumbs.db"}
 PROTECTED_EXTENSIONS = {".dat", ".log", ".ini", ".sys", ".tmp"}
-PROJECT_FILES = {"organizer.py", "requirements.txt", "README.md", ".gitignore", "pytest.ini"}
+PROJECT_FILES = {
+    "organizer.py",
+    "requirements.txt",
+    "README.md",
+    ".gitignore",
+    "pytest.ini",
+    HISTORY_FILENAME,
+}
 
 
 def normalize_path(raw_path):
@@ -262,6 +271,117 @@ def get_unique_destination(dest_dir, filename, reserved_paths=None):
     return dest_path
 
 
+def load_history(target_path):
+    """Charge la liste des sessions enregistrées dans le dossier cible."""
+    history_file = target_path / HISTORY_FILENAME
+    if not history_file.exists():
+        return []
+    try:
+        data = json.loads(history_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_history_session(target_path, moves):
+    """Ajoute une session de déplacements au journal JSON du dossier cible."""
+    if not moves:
+        return
+    sessions = load_history(target_path)
+    sessions.append(
+        {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "moves": moves,
+        }
+    )
+    history_file = target_path / HISTORY_FILENAME
+    history_file.write_text(
+        json.dumps(sessions, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def undo_last_organize(target_dir, dry_run=False):
+    """Annule la dernière session de tri et restaure les fichiers à leur emplacement d'origine."""
+    target_path = Path(normalize_path(target_dir)).expanduser()
+
+    if not target_path.exists() or not target_path.is_dir():
+        print(f"Erreur : Le dossier '{target_path}' n'existe pas.")
+        return
+
+    sessions = load_history(target_path)
+    if not sessions:
+        print(f"Aucun historique de tri à annuler dans '{target_path}'.")
+        return
+
+    last_session = sessions.pop()
+    moves = last_session.get("moves", [])
+    timestamp = last_session.get("timestamp", "inconnue")
+
+    if dry_run:
+        print(f"=== SIMULATION D'ANNULATION (--undo --dry-run) sur {target_path} ===")
+        print(f"Session ciblée : {timestamp} ({len(moves)} opération(s))\n")
+    else:
+        print(f"Annulation du tri du {timestamp} sur {target_path}...")
+
+    restored_count = 0
+    candidate_dirs = set()
+
+    for move in reversed(moves):
+        src_path = Path(move["src"])
+        dst_path = Path(move["dst"])
+
+        if not dst_path.exists():
+            print(f"  [Ignoré] Fichier déplacé introuvable : {dst_path.name}")
+            continue
+
+        restored_target = (
+            get_unique_destination(src_path.parent, src_path.name)
+            if src_path.exists()
+            else src_path
+        )
+
+        rel_dst = (
+            dst_path.relative_to(target_path)
+            if dst_path.is_relative_to(target_path)
+            else dst_path.name
+        )
+
+        if dry_run:
+            print(f"[Simulation] {rel_dst} -> {restored_target.name}")
+            restored_count += 1
+        else:
+            try:
+                restored_target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dst_path), str(restored_target))
+                print(f"Restauré : {rel_dst} -> {restored_target.name}")
+                restored_count += 1
+                if dst_path.parent != target_path:
+                    candidate_dirs.add(dst_path.parent)
+            except Exception as e:
+                print(f"  [Erreur] Impossible de restaurer {dst_path.name} : {e}")
+
+    if not dry_run:
+        for folder in sorted(candidate_dirs, key=lambda p: len(p.parts), reverse=True):
+            try:
+                if folder.exists() and folder.is_dir() and not any(folder.iterdir()):
+                    folder.rmdir()
+            except OSError:
+                pass
+
+        history_file = target_path / HISTORY_FILENAME
+        if sessions:
+            history_file.write_text(
+                json.dumps(sessions, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        elif history_file.exists():
+            history_file.unlink()
+
+    action = "simulé(s)" if dry_run else "restauré(s)"
+    print(f"\nTerminé ! {restored_count} fichier(s) {action}.")
+
+
 def organize_folder(
     target_dir,
     dry_run=False,
@@ -288,6 +408,7 @@ def organize_folder(
     files_processed = 0
     ai_used = False
     reserved_paths = set()
+    recorded_moves = []
 
     try:
         for item in sorted(target_path.iterdir()):
@@ -331,6 +452,7 @@ def organize_folder(
                     shutil.move(str(item), str(final_dest))
                     print(f"Déplacé : {item.name} -> {destination_folder}/{final_dest.name}")
                     files_processed += 1
+                    recorded_moves.append({"src": str(item), "dst": str(final_dest)})
                 except PermissionError:
                     print(f"  [Ignoré] Fichier verrouillé ou protégé : {item.name}")
                 except Exception as e:
@@ -340,6 +462,8 @@ def organize_folder(
     finally:
         if ai_used:
             unload_model(model_name)
+        if not dry_run and recorded_moves:
+            save_history_session(target_path, recorded_moves)
 
     action = "simulé(s)" if dry_run else "organisé(s)"
     print(f"\nTerminé ! {files_processed} fichier(s) {action}.")
@@ -358,7 +482,12 @@ def parse_args():
         "--dry-run",
         "-n",
         action="store_true",
-        help="Prévisualise les renommages et déplacements sans modifier les fichiers.",
+        help="Prévisualise les opérations sans modifier les fichiers.",
+    )
+    parser.add_argument(
+        "--undo",
+        action="store_true",
+        help="Annule le dernier tri effectué dans ce dossier et restaure les fichiers d'origine.",
     )
     parser.add_argument(
         "--model",
@@ -388,11 +517,14 @@ if __name__ == "__main__":
     dossier = args.folder or input(
         "Entrez le chemin du dossier à trier (ex: C:\\Users\\kouss\\Downloads) : "
     )
-    organize_folder(
-        dossier,
-        dry_run=args.dry_run,
-        model_name=args.model,
-        use_ai=not args.no_ai,
-        enable_ocr=not args.no_ocr,
-        ocr_lang=args.ocr_lang,
-    )
+    if args.undo:
+        undo_last_organize(dossier, dry_run=args.dry_run)
+    else:
+        organize_folder(
+            dossier,
+            dry_run=args.dry_run,
+            model_name=args.model,
+            use_ai=not args.no_ai,
+            enable_ocr=not args.no_ocr,
+            ocr_lang=args.ocr_lang,
+        )
